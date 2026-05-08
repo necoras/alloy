@@ -1,4 +1,9 @@
 // Package prometheus provides an otelcol.exporter.prometheus component.
+//
+// The component converts OTLP metrics to Prometheus format. When
+// convert_histograms_to_nhcb is enabled, OTLP explicit bucket histograms are
+// converted to Prometheus native histograms with custom buckets (NHCB) instead
+// of being expanded into classic _bucket/_sum/_count series.
 package prometheus
 
 import (
@@ -42,6 +47,7 @@ type Arguments struct {
 	AddMetricSuffixes             bool                 `alloy:"add_metric_suffixes,attr,optional"`
 	ResourceToTelemetryConversion bool                 `alloy:"resource_to_telemetry_conversion,attr,optional"`
 	HonorMetadata                 bool                 `alloy:"honor_metadata,attr,optional"`
+	ConvertHistogramsToNHCB       bool                 `alloy:"convert_histograms_to_nhcb,attr,optional"`
 }
 
 // DefaultArguments holds defaults values.
@@ -53,6 +59,7 @@ var DefaultArguments = Arguments{
 	AddMetricSuffixes:             true,
 	ResourceToTelemetryConversion: false,
 	HonorMetadata:                 false,
+	ConvertHistogramsToNHCB:       false,
 }
 
 // SetToDefault implements syntax.Defaulter.
@@ -165,5 +172,6 @@ func convertArgumentsToConvertOptions(args Arguments) convert.Options {
 		AddMetricSuffixes:             args.AddMetricSuffixes,
 		ResourceToTelemetryConversion: args.ResourceToTelemetryConversion,
 		HonorMetadata:                 args.HonorMetadata,
+		ConvertHistogramsToNHCB:       args.ConvertHistogramsToNHCB,
 	}
 }

@@ -26,6 +26,7 @@ import (
 	"github.com/prometheus/prometheus/model/timestamp"
 	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/util/convertnhcb"
 	"go.opentelemetry.io/collector/consumer"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
@@ -68,6 +69,10 @@ type Options struct {
 	// ResourceToTelemetryConversion controls whether to convert resource attributes to Prometheus-compatible datapoint attributes
 	ResourceToTelemetryConversion bool
 	HonorMetadata                 bool
+	// ConvertHistogramsToNHCB controls whether OTLP explicit bucket histograms
+	// are converted to Prometheus native histograms with custom buckets (NHCB)
+	// instead of being expanded into classic _bucket/_sum/_count series.
+	ConvertHistogramsToNHCB bool
 }
 
 var _ consumer.Metrics = (*Converter)(nil)
@@ -501,6 +506,11 @@ func (conv *Converter) consumeHistogram(app storage.Appender, memResource *memor
 		return
 	}
 
+	if conv.getOpts().ConvertHistogramsToNHCB {
+		conv.consumeHistogramAsNHCB(app, memResource, memScope, m, resAttrs)
+		return
+	}
+
 	metricMD := conv.createOrUpdateMetadata(metricName, metadata.Metadata{
 		Type: model.MetricTypeHistogram,
 		Unit: m.Unit(),
@@ -620,6 +630,91 @@ func (conv *Converter) consumeHistogram(app storage.Appender, memResource *memor
 				if err := conv.writeExemplar(app, infBucket, exemplars[exemplarInd]); err != nil {
 					level.Error(conv.log).Log("msg", "failed to add exemplar", "metric name", metricName, "bucket", bucketLabel.Value, "err", err)
 				}
+			}
+		}
+	}
+
+	// Write metadata after series data, so the series exists in the appender.
+	if conv.getOpts().HonorMetadata {
+		if err := metricMD.WriteTo(app, time.Now()); err != nil {
+			level.Warn(conv.log).Log("msg", "failed to write metric family metadata", "metric name", metricName, "err", err)
+		}
+	}
+}
+
+// consumeHistogramAsNHCB converts OTLP explicit bucket histograms to Prometheus
+// native histograms with custom buckets (NHCB) using the convertnhcb package.
+func (conv *Converter) consumeHistogramAsNHCB(app storage.Appender, memResource *memorySeries, memScope *memorySeries, m pmetric.Metric, resAttrs pcommon.Map) {
+	metricName := prometheus.BuildCompliantName(m, "", conv.opts.AddMetricSuffixes)
+
+	metricMD := conv.createOrUpdateMetadata(metricName, metadata.Metadata{
+		Type: model.MetricTypeHistogram,
+		Unit: m.Unit(),
+		Help: m.Description(),
+	})
+
+	// Write series data first, so the series exists before we write metadata.
+	for dpcount := 0; dpcount < m.Histogram().DataPoints().Len(); dpcount++ {
+		dp := m.Histogram().DataPoints().At(dpcount)
+
+		if conv.getOpts().ResourceToTelemetryConversion {
+			joinAttributeMaps(resAttrs, dp.Attributes())
+		}
+
+		memSeries := conv.getOrCreateSeries(memResource, memScope, metricName, dp.Attributes())
+
+		ts := dp.Timestamp().AsTime()
+		if ts.Before(memSeries.Timestamp()) {
+			// Out-of-order; skip.
+			continue
+		}
+		memSeries.SetTimestamp(ts)
+
+		// Build the NHCB using convertnhcb.TempHistogram.
+		tempHist := convertnhcb.NewTempHistogram()
+
+		if dp.HasSum() {
+			if err := tempHist.SetSum(dp.Sum()); err != nil {
+				level.Error(conv.log).Log("msg", "failed to set NHCB sum", "metric name", metricName, "err", err)
+				continue
+			}
+		}
+		if err := tempHist.SetCount(float64(dp.Count())); err != nil {
+			level.Error(conv.log).Log("msg", "failed to set NHCB count", "metric name", metricName, "err", err)
+			continue
+		}
+
+		// Calculate cumulative bucket counts and set them on the TempHistogram.
+		// OTLP uses non-cumulative (per-bucket) counts; convertnhcb expects cumulative.
+		var cumCount uint64
+		for i := 0; i < dp.ExplicitBounds().Len() && i < dp.BucketCounts().Len(); i++ {
+			cumCount += dp.BucketCounts().At(i)
+			bound := dp.ExplicitBounds().At(i)
+			if err := tempHist.SetBucketCount(bound, float64(cumCount)); err != nil {
+				level.Error(conv.log).Log("msg", "failed to set NHCB bucket count", "metric name", metricName, "bound", bound, "err", err)
+				continue
+			}
+		}
+		// Set the +Inf bucket with the total count.
+		if err := tempHist.SetBucketCount(math.Inf(1), float64(dp.Count())); err != nil {
+			level.Error(conv.log).Log("msg", "failed to set NHCB +Inf bucket count", "metric name", metricName, "err", err)
+			continue
+		}
+
+		h, fh, err := tempHist.Convert()
+		if err != nil {
+			level.Error(conv.log).Log("msg", "failed to convert histogram to NHCB", "metric name", metricName, "err", err)
+			continue
+		}
+
+		if err := memSeries.WriteNativeHistogramTo(app, ts, h, fh); err != nil {
+			level.Error(conv.log).Log("msg", "failed to write NHCB native histogram", "metric name", metricName, "err", err)
+			continue
+		}
+
+		for i := 0; i < dp.Exemplars().Len(); i++ {
+			if err := conv.writeExemplar(app, memSeries, dp.Exemplars().At(i)); err != nil {
+				level.Error(conv.log).Log("msg", "failed to add exemplar", "metric name", metricName, "err", err)
 			}
 		}
 	}
